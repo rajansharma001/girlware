@@ -46,6 +46,8 @@ export const FABRIC_PROFILES = {
 };
 
 export const KURTHAS = [
+  // Tip: To upgrade any kurtha to real multi-angle studio photo scrubbing,
+  // add `frames360: ['assets/360/amethyst-silk/01.webp', ...]` (12-24 angles).
   {
     id: 'rose-organza',
     name: 'Dusty Rose Silk Organza Kurtha',
@@ -413,9 +415,137 @@ export function addItemToBag(item, size, qty = 1) {
   showToast(`Added ${qty} × ${item.name} (${size})`);
 }
 
+// ============================================================================
+// Tailored Back-of-Garment Procedural Texture Builder (For Realistic 360° Spin)
+// Preserves exact garment cutout alpha while crafting a clean tailored back weave
+// ============================================================================
+const backTexCache = new Map();
+
+export function buildTailoredBackCanvas(img) {
+  const w = 512;
+  const h = Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * w) || 682;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+
+  // 1. Clean mirrored garment cutout so silhouette, sleeves & zari hem align seamlessly from behind
+  ctx.save();
+  ctx.translate(w, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(img, 0, 0, w, h);
+  ctx.restore();
+
+  // 2. Subtle uniform studio back-light shading + delicate woven slub lines (zero hard patch!)
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-atop';
+  ctx.fillStyle = '#220c2e';
+  ctx.globalAlpha = 0.09;
+  ctx.fillRect(0, h * 0.16, w, h * 0.84);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.globalAlpha = 0.035;
+  for (let y = Math.round(h * 0.17); y < h; y += 6) {
+    ctx.fillRect(0, y, w, 1);
+  }
+  ctx.restore();
+  return c;
+}
+
+export function getTailoredBackDataURL(item) {
+  if (backTexCache.has(item.id)) return Promise.resolve(backTexCache.get(item.id));
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const url = buildTailoredBackCanvas(img, item.color).toDataURL('image/webp', 0.86);
+        backTexCache.set(item.id, url);
+        resolve(url);
+      } catch {
+        resolve(item.image);
+      }
+    };
+    img.onerror = () => resolve(item.image);
+    img.src = item.image;
+  });
+}
+
 let modalItemIndex = 0;
 let modalQty = 1;
 let selectedSize = 'M';
+const modal360 = {
+  active: false,
+  angle: 0,
+  autoSpin: false,
+  dragging: false,
+  startX: 0,
+  startAngle: 0,
+  raf: null,
+  lastTime: 0,
+  currentItem: null,
+};
+
+function updateModal360Visual() {
+  const card = document.getElementById('modal360Card');
+  const degEl = document.getElementById('modal360Deg');
+  const imgEl = document.getElementById('modalImg');
+  if (!card) return;
+
+  const deg = ((modal360.angle % 360) + 360) % 360;
+  const sideLabel = deg < 45 || deg >= 315 ? 'Front' : deg < 135 ? 'Side' : deg < 225 ? 'Back' : 'Side';
+  if (degEl) degEl.textContent = `${Math.round(deg)}° · ${sideLabel}`;
+
+  const frames = modal360.currentItem?.frames360;
+  if (Array.isArray(frames) && frames.length >= 4 && imgEl) {
+    // True multi-angle studio photo sequence scrubbing!
+    const fIdx = Math.floor((deg / 360) * frames.length) % frames.length;
+    if (imgEl.dataset.frameSrc !== frames[fIdx]) {
+      imgEl.dataset.frameSrc = frames[fIdx];
+      imgEl.src = frames[fIdx];
+    }
+    card.style.transform = 'rotateY(0deg)';
+  } else {
+    // Smooth 3D dual-shell turntable rotation
+    card.style.transform = `rotateY(${modal360.angle.toFixed(1)}deg)`;
+  }
+}
+
+function tickModal360(now) {
+  if (!modal360.active || !modal360.autoSpin) {
+    modal360.raf = null;
+    return;
+  }
+  const dt = Math.min(0.05, Math.max(0.004, (now - modal360.lastTime) / 1000));
+  modal360.lastTime = now;
+  if (!modal360.dragging) {
+    modal360.angle = (modal360.angle + dt * 42) % 360;
+    updateModal360Visual();
+  }
+  modal360.raf = requestAnimationFrame(tickModal360);
+}
+
+function setModal360Active(enabled) {
+  const visual = document.querySelector('.modal-visual');
+  const toggleBtn = document.getElementById('modal360Toggle');
+  modal360.active = enabled;
+  modal360.autoSpin = enabled;
+  if (!enabled) {
+    modal360.angle = 0;
+    if (modal360.raf) cancelAnimationFrame(modal360.raf);
+    modal360.raf = null;
+  }
+  if (visual) visual.classList.toggle('is-360', enabled);
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('active', enabled);
+    toggleBtn.setAttribute('aria-pressed', String(enabled));
+  }
+  updateModal360Visual();
+  if (enabled && !modal360.raf) {
+    modal360.lastTime = performance.now();
+    modal360.raf = requestAnimationFrame(tickModal360);
+  }
+}
 
 export function openQuickViewModal(index = 0) {
   const backdrop = document.getElementById('quickViewBackdrop');
@@ -426,10 +556,22 @@ export function openQuickViewModal(index = 0) {
   if (qtyVal) qtyVal.textContent = '1';
 
   const item = KURTHAS[modalItemIndex];
+  modal360.currentItem = item;
   const prof = FABRIC_PROFILES[item.weight] || FABRIC_PROFILES.medium;
 
-  document.getElementById('modalImg').src = item.image;
-  document.getElementById('modalImg').alt = item.name;
+  const imgEl = document.getElementById('modalImg');
+  const backImgEl = document.getElementById('modalImgBack');
+  imgEl.dataset.frameSrc = '';
+  imgEl.src = item.image;
+  imgEl.alt = item.name;
+  if (backImgEl) {
+    backImgEl.src = item.image;
+    backImgEl.alt = `${item.name} — Back view`;
+    getTailoredBackDataURL(item).then((url) => {
+      if (modal360.currentItem === item) backImgEl.src = url;
+    });
+  }
+
   document.getElementById('modalFabric').textContent = item.fabric;
   document.getElementById('modalTitle').textContent = item.name;
   document.getElementById('modalPrice').textContent = item.price;
@@ -438,11 +580,14 @@ export function openQuickViewModal(index = 0) {
   document.getElementById('modalWeight').textContent = prof.label;
   document.getElementById('modalCare').textContent = item.care;
 
+  setModal360Active(false);
+
   backdrop.classList.add('open');
   backdrop.setAttribute('aria-hidden', 'false');
 }
 
 export function closeQuickViewModal() {
+  setModal360Active(false);
   const backdrop = document.getElementById('quickViewBackdrop');
   if (!backdrop) return;
   backdrop.classList.remove('open');
@@ -845,6 +990,42 @@ export function initGlobalShell() {
   }
 
   if (closeQuickView) closeQuickView.addEventListener('click', closeQuickViewModal);
+
+  // Quick View Modal 360° Interactive Turntable wiring
+  const modal360Toggle = document.getElementById('modal360Toggle');
+  const modal360Stage = document.getElementById('modal360Stage');
+  if (modal360Toggle) {
+    modal360Toggle.addEventListener('click', () => setModal360Active(!modal360.active));
+  }
+  if (modal360Stage) {
+    modal360Stage.addEventListener('pointerdown', (e) => {
+      if (!modal360.active) return;
+      modal360.dragging = true;
+      modal360.autoSpin = false;
+      modal360.startX = e.clientX;
+      modal360.startAngle = modal360.angle;
+      modal360Stage.classList.add('dragging');
+      try { modal360Stage.setPointerCapture(e.pointerId); } catch {}
+    });
+    modal360Stage.addEventListener('pointermove', (e) => {
+      if (!modal360.dragging) return;
+      const dx = e.clientX - modal360.startX;
+      modal360.angle = modal360.startAngle + dx * 1.15;
+      updateModal360Visual();
+    });
+    const endModal360Drag = (e) => {
+      if (!modal360.dragging) return;
+      modal360.dragging = false;
+      modal360Stage.classList.remove('dragging');
+      if (e) {
+        try {
+          if (modal360Stage.hasPointerCapture(e.pointerId)) modal360Stage.releasePointerCapture(e.pointerId);
+        } catch {}
+      }
+    };
+    modal360Stage.addEventListener('pointerup', endModal360Drag);
+    modal360Stage.addEventListener('pointercancel', endModal360Drag);
+  }
   if (quickViewBackdrop) {
     quickViewBackdrop.addEventListener('click', (e) => {
       if (e.target === quickViewBackdrop) closeQuickViewModal();

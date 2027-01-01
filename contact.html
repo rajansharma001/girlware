@@ -370,7 +370,22 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <button class="close-icon" id="closeQuickView" aria-label="Close">&times;</button>
       <div class="modal-layout">
-        <div class="modal-visual"><img id="modalImg" src="" alt="" /></div>
+        <div class="modal-visual">
+          <button type="button" class="modal-360-toggle" id="modal360Toggle" aria-pressed="false" aria-label="Toggle 360 degree spin">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+            <span>360°</span>
+          </button>
+          <div class="modal-360-stage" id="modal360Stage">
+            <div class="modal-360-card" id="modal360Card">
+              <img class="modal-360-face modal-360-front" id="modalImg" src="" alt="" />
+              <img class="modal-360-face modal-360-back" id="modalImgBack" src="" alt="" />
+            </div>
+          </div>
+          <span class="modal-360-hud" id="modal360Deg">0° · Front</span>
+        </div>
         <div class="modal-details">
           <div class="modal-eyebrow" id="modalFabric"></div>
           <h2 class="modal-title" id="modalTitle"></h2>

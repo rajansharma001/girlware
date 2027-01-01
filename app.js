@@ -4,6 +4,7 @@ import {
   KURTHAS,
   wrapIndex,
   shortestSignedOffset,
+  buildTailoredBackCanvas,
   openQuickViewModal,
   closeQuickViewModal,
   closeBagPanel,
@@ -40,8 +41,14 @@ const sheetPrice = document.getElementById('sheetPrice');
 const swatchContainer = document.getElementById('swatchContainer');
 const btnQuickView = document.getElementById('btnQuickView');
 const btnToggleLoupe = document.getElementById('btnToggleLoupe');
+const btnToggle360 = document.getElementById('btnToggle360');
 const prevBtn = document.getElementById('prevBtn');
 const nextBtn = document.getElementById('nextBtn');
+
+const spinBar = document.getElementById('spinBar');
+const spinDegReadout = document.getElementById('spinDegReadout');
+const spinAutoBtn = document.getElementById('spinAutoBtn');
+const spinExitBtn = document.getElementById('spinExitBtn');
 
 const fabricLoupe = document.getElementById('fabricLoupe');
 const loupeLens = document.getElementById('loupeLens');
@@ -281,7 +288,7 @@ class ClothGarment {
       transparent: true,
       opacity: 0,
       alphaTest: 0.05,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
       roughness: this.profile.roughness,
       metalness: 0.05,
       sheen: this.profile.sheen,
@@ -289,23 +296,46 @@ class ClothGarment {
       sheenColor: new THREE.Color('#fff0f7'),
     });
 
+    // Tailored Back-of-Kurtha Material (Visible cleanly during 360° Turntable Spin!)
+    this.backMaterial = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color('#ffffff'),
+      transparent: true,
+      opacity: 0,
+      alphaTest: 0.05,
+      side: THREE.BackSide,
+      roughness: Math.min(0.88, this.profile.roughness + 0.06),
+      metalness: 0.04,
+      sheen: this.profile.sheen * 0.9,
+      sheenRoughness: 0.6,
+      sheenColor: new THREE.Color('#f7d5e6'),
+    });
+
     this.depthMaterial = new THREE.MeshDepthMaterial({
       depthPacking: THREE.RGBADepthPacking,
       alphaTest: 0.35,
     });
 
+    this.group = new THREE.Group();
+    this.group.position.set(0, RAIL_Y, 0);
+    this.group.visible = false; // Never show untextured gray rectangle!
+
     this.mesh = new THREE.Mesh(this.geometry, this.material);
     this.mesh.castShadow = false;
-    this.mesh.visible = false; // Never show untextured gray rectangle!
     this.mesh.customDepthMaterial = this.depthMaterial;
     this.mesh.userData.garment = this;
-    this.mesh.position.set(0, RAIL_Y, 0);
+    this.group.add(this.mesh);
+
+    // Subtle offset back shell gives sculptural fabric thickness during 360° spin
+    this.backMesh = new THREE.Mesh(this.geometry, this.backMaterial);
+    this.backMesh.position.z = -0.022;
+    this.backMesh.userData.garment = this;
+    this.group.add(this.backMesh);
 
     this.textureReady = false;
     this.fadeAlpha = 0;
 
     this.loadTexture(item.image);
-    scene.add(this.mesh);
+    scene.add(this.group);
   }
 
   wake() {
@@ -350,13 +380,21 @@ class ClothGarment {
       this.depthMaterial.map = tex;
       this.depthMaterial.needsUpdate = true;
 
-      this.textureReady = true;
-      this.mesh.visible = true;
-      this.mesh.castShadow = true;
-      this.wake();
-      onGarmentTextureLoaded(this.index);
-
       if (tex.image) {
+        // Generate tailored back-of-kurtha canvas texture for realistic 360° spin
+        try {
+          const backCanvas = buildTailoredBackCanvas(tex.image, this.item.color);
+          const backTex = new THREE.CanvasTexture(backCanvas);
+          backTex.colorSpace = THREE.SRGBColorSpace;
+          backTex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+          backTex.needsUpdate = true;
+          this.backMaterial.map = backTex;
+          this.backMaterial.needsUpdate = true;
+        } catch {
+          this.backMaterial.map = tex;
+          this.backMaterial.needsUpdate = true;
+        }
+
         const c = document.createElement('canvas');
         c.width = this.alphaW;
         c.height = this.alphaH;
@@ -368,6 +406,12 @@ class ClothGarment {
           this.alphaGrid[i] = px[i * 4 + 3];
         }
       }
+
+      this.textureReady = true;
+      this.group.visible = true;
+      this.mesh.castShadow = true;
+      this.wake();
+      onGarmentTextureLoaded(this.index);
     });
   }
 
@@ -471,15 +515,17 @@ class ClothGarment {
       this.resetRestPose();
     }
 
-    this.mesh.position.set(this.anchorX, RAIL_Y, this.anchorZ);
-    this.mesh.scale.setScalar(this.scale);
+    this.group.position.set(this.anchorX, RAIL_Y, this.anchorZ);
+    this.group.scale.setScalar(this.scale);
     const lum = 0.68 + this.focus * 0.40;
     this.material.color.setRGB(lum, lum * 0.996, lum);
+    this.backMaterial.color.setRGB(lum * 0.96, lum * 0.95, lum * 0.97);
 
     if (!this.textureReady) return;
     if (this.fadeAlpha < 1) {
       this.fadeAlpha = Math.min(1, this.fadeAlpha + dt * 3.0);
       this.material.opacity = this.fadeAlpha;
+      this.backMaterial.opacity = this.fadeAlpha;
     }
 
     // Opening wind gust (1.75s) -> decays smoothly to 0 so garments rest still!
@@ -725,6 +771,19 @@ const loupe = {
   insideCanvas: false,
 };
 
+const spin360 = {
+  active: false,
+  angle: 0,        // radians
+  targetAngle: 0,  // radians
+  vel: 0,          // rad/s
+  autoSpin: true,
+  isDragging: false,
+  dragStartX: 0,
+  dragStartAngle: 0,
+  lastPointerX: 0,
+  lastPointerTime: 0,
+};
+
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 let lastHoverX = null;
@@ -781,8 +840,8 @@ function buildRack() {
     g.prevAnchorZ = g.anchorZ;
     g.scale = 0.76 + smoothFocus * 0.38;
     g.focus = smoothFocus;
-    g.mesh.position.set(g.anchorX, RAIL_Y, g.anchorZ);
-    g.mesh.scale.setScalar(g.scale);
+    g.group.position.set(g.anchorX, RAIL_Y, g.anchorZ);
+    g.group.scale.setScalar(g.scale);
   });
 
   renderCatalog();
@@ -1039,7 +1098,7 @@ webglStage.addEventListener(
 webglStage.addEventListener(
   'touchmove',
   (e) => {
-    if (e.touches.length === 1 && (pinch.active || rail.isDragging || isLoupeActive())) e.preventDefault();
+    if (e.touches.length === 1 && (pinch.active || rail.isDragging || spin360.isDragging || isLoupeActive())) e.preventDefault();
   },
   { passive: false }
 );
@@ -1054,6 +1113,20 @@ webglStage.addEventListener('pointerdown', (e) => {
     return;
   }
   if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+  if (spin360.active) {
+    spin360.isDragging = true;
+    spin360.autoSpin = false;
+    updateSpinUI();
+    spin360.dragStartX = e.clientX;
+    spin360.dragStartAngle = spin360.angle;
+    spin360.lastPointerX = e.clientX;
+    spin360.lastPointerTime = performance.now();
+    spin360.vel = 0;
+    webglStage.classList.add('cursor-rail-drag');
+    try { webglStage.setPointerCapture(e.pointerId); } catch {}
+    return;
+  }
 
   const isTouch = e.pointerType === 'touch';
   const res = raycastGarments(e.clientX, e.clientY, false);
@@ -1107,6 +1180,21 @@ webglStage.addEventListener('pointermove', (e) => {
     return;
   }
 
+  if (spin360.active && spin360.isDragging) {
+    const dx = e.clientX - spin360.dragStartX;
+    const radPerPx = window.innerWidth < 768 ? 0.016 : 0.011;
+    spin360.angle = spin360.dragStartAngle + dx * radPerPx;
+    spin360.targetAngle = spin360.angle;
+
+    const dt = Math.max(0.008, (now - spin360.lastPointerTime) / 1000);
+    const stepDx = e.clientX - spin360.lastPointerX;
+    spin360.vel = spin360.vel * 0.5 + ((stepDx * radPerPx) / dt) * 0.5;
+    spin360.lastPointerX = e.clientX;
+    spin360.lastPointerTime = now;
+    if (garments[activeIndex]) garments[activeIndex].wake();
+    return;
+  }
+
   if (pinch.active) {
     if (pinch.pointerId !== null && e.pointerId !== pinch.pointerId) return;
     setNDCFromEvent(e.clientX, e.clientY);
@@ -1155,6 +1243,18 @@ webglStage.addEventListener('pointermove', (e) => {
 });
 
 function releasePointer(e) {
+  if (spin360.isDragging) {
+    spin360.isDragging = false;
+    webglStage.classList.remove('cursor-rail-drag');
+    spin360.vel = Math.max(-7.5, Math.min(7.5, spin360.vel));
+    if (e) {
+      try {
+        if (webglStage.hasPointerCapture(e.pointerId)) webglStage.releasePointerCapture(e.pointerId);
+      } catch {}
+    }
+    return;
+  }
+
   if (pinch.active) {
     if (pinch.garment) pinch.garment.wake();
     pinch.active = false;
@@ -1227,9 +1327,78 @@ function isLoupeActive() {
 }
 
 function setLoupePinned(enabled) {
+  if (enabled && spin360.active) setSpin360Active(false);
   loupe.pinned = enabled;
   updateLoupeUI();
 }
+
+// ============================================================================
+// Interactive 360° Turntable View Controller (Drag-to-Spin + Auto-Spin + Snap)
+// ============================================================================
+function updateSpinUI() {
+  const on = spin360.active;
+  if (btnToggle360) {
+    btnToggle360.classList.toggle('active', on);
+    btnToggle360.setAttribute('aria-pressed', String(on));
+  }
+  if (spinBar) {
+    spinBar.classList.toggle('visible', on);
+    spinBar.setAttribute('aria-hidden', String(!on));
+  }
+  if (spinAutoBtn) {
+    spinAutoBtn.classList.toggle('active', spin360.autoSpin);
+    spinAutoBtn.textContent = spin360.autoSpin ? 'Pause' : 'Auto-Spin';
+  }
+}
+
+function setSpin360Active(enabled) {
+  if (enabled && isLoupeActive()) {
+    loupe.pinned = false;
+    loupe.shiftHeld = false;
+    updateLoupeUI();
+  }
+  spin360.active = enabled;
+  spin360.isDragging = false;
+  spin360.vel = 0;
+  if (enabled) {
+    spin360.autoSpin = true;
+    if (garments[activeIndex]) garments[activeIndex].wake();
+  } else {
+    spin360.autoSpin = false;
+    // Smoothly return to nearest 0° front facing
+    const turns = Math.round(spin360.angle / (Math.PI * 2));
+    spin360.targetAngle = turns * Math.PI * 2;
+  }
+  updateSpinUI();
+}
+
+function snapSpinToDeg(deg) {
+  if (!spin360.active) setSpin360Active(true);
+  spin360.autoSpin = false;
+  spin360.vel = 0;
+  const twoPi = Math.PI * 2;
+  const currentMod = ((spin360.angle % twoPi) + twoPi) % twoPi;
+  const targetMod = (deg * Math.PI) / 180;
+  let diff = targetMod - currentMod;
+  if (diff > Math.PI) diff -= twoPi;
+  if (diff < -Math.PI) diff += twoPi;
+  spin360.targetAngle = spin360.angle + diff;
+  updateSpinUI();
+}
+
+if (btnToggle360) btnToggle360.addEventListener('click', () => setSpin360Active(!spin360.active));
+if (spinExitBtn) spinExitBtn.addEventListener('click', () => setSpin360Active(false));
+if (spinAutoBtn) {
+  spinAutoBtn.addEventListener('click', () => {
+    spin360.autoSpin = !spin360.autoSpin;
+    spin360.vel = 0;
+    spin360.targetAngle = spin360.angle;
+    updateSpinUI();
+  });
+}
+document.querySelectorAll('.spin-snap-pill').forEach((btn) => {
+  btn.addEventListener('click', () => snapSpinToDeg(Number(btn.dataset.deg)));
+});
 
 function setLoupeZoom(next) {
   loupe.zoom = Math.max(2.2, Math.min(5.0, next));
@@ -1301,6 +1470,7 @@ window.addEventListener('keydown', (e) => {
     loupe.pinned = false;
     loupe.shiftHeld = false;
     updateLoupeUI();
+    if (spin360.active) setSpin360Active(false);
     closeQuickViewModal();
     closeBagPanel();
   }
@@ -1399,17 +1569,53 @@ function animate(now) {
   const wrappedNearest = wrapIndex(Math.round(rail.pos), n);
   if (wrappedNearest !== activeIndex) syncActiveUI(wrappedNearest);
 
+  // 360° Turntable rotation physics
+  if (spin360.active) {
+    if (!spin360.isDragging) {
+      if (spin360.autoSpin) {
+        spin360.angle += dt * 0.68; // Silky ~39°/sec boutique turntable spin
+        spin360.targetAngle = spin360.angle;
+      } else if (Math.abs(spin360.vel) > 0.04) {
+        spin360.angle += spin360.vel * dt;
+        spin360.vel *= Math.exp(-3.8 * dt);
+        spin360.targetAngle = spin360.angle;
+      } else {
+        spin360.vel = 0;
+        spin360.angle += (spin360.targetAngle - spin360.angle) * Math.min(1, dt * 8.5);
+      }
+    }
+    const deg = (((spin360.angle * 180) / Math.PI) % 360 + 360) % 360;
+    const face = deg < 45 || deg >= 315 ? 'FRONT' : deg < 135 ? 'SIDE' : deg < 225 ? 'BACK' : 'SIDE';
+    if (spinDegReadout) spinDegReadout.textContent = `${Math.round(deg)}° · ${face}`;
+    document.querySelectorAll('.spin-snap-pill').forEach((btn) => {
+      const targetD = Number(btn.dataset.deg);
+      const dist = Math.min(Math.abs(deg - targetD), 360 - Math.abs(deg - targetD));
+      btn.classList.toggle('active', !spin360.autoSpin && dist < 24);
+    });
+  } else {
+    spin360.angle += (spin360.targetAngle - spin360.angle) * Math.min(1, dt * 9.5);
+  }
+
   garments.forEach((g, i) => {
     const offset = shortestSignedOffset(i, rail.pos, n);
     const absOff = Math.abs(offset);
     const f = Math.max(0, 1 - absOff / 1.05);
     const smoothFocus = f * f * (3 - 2 * f);
 
-    const partGap = Math.sign(offset) * Math.min(1, absOff) * 0.62;
+    // In 360° mode, gently part neighbor garments wider so the spinning centerpiece shines!
+    const extraSpread = spin360.active ? Math.sign(offset) * Math.min(1, absOff) * 0.72 : 0;
+    const partGap = Math.sign(offset) * Math.min(1, absOff) * 0.62 + extraSpread;
     g.anchorX = offset * rail.spacing + partGap;
-    g.anchorZ = -0.28 + smoothFocus * 0.40;
-    g.scale = 0.76 + smoothFocus * 0.38;
+    g.anchorZ = -0.28 + smoothFocus * (spin360.active ? 0.52 : 0.40);
+    g.scale = 0.76 + smoothFocus * (spin360.active ? 0.41 : 0.38);
     g.focus = smoothFocus;
+
+    // Spin only the active centerpiece garment; smoothly reset non-active garments to 0°
+    if (i === activeIndex) {
+      g.group.rotation.y = spin360.angle;
+    } else {
+      g.group.rotation.y += (0 - g.group.rotation.y) * Math.min(1, dt * 8);
+    }
 
     g.step(dt, timeSec, loadElapsed, rail.vel, railAccelX, pinch, rail.spacing);
   });
